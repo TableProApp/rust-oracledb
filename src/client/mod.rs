@@ -868,6 +868,7 @@ impl Client {
                 self.transport.negotiate_tls(address.host(), &self.config)?;
             }
         }
+        self.transport.limit_packet_size(connect_message.sdu as usize);
         self.caps.adjust_for_protocol(
             connect_message.protocol_version,
             connect_message.protocol_flags,

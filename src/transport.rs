@@ -504,6 +504,12 @@ impl Transport {
         self.max_packet_size = size;
     }
 
+    /// Lowers the size of the packets sent to the one the server accepted,
+    /// which is never below 512 bytes.
+    pub(crate) fn limit_packet_size(&mut self, size: usize) {
+        self.max_packet_size = min(self.max_packet_size, size.max(512));
+    }
+
     /// Sets the read and write timeouts for the transport.
     pub(crate) fn set_timeout(
         &self,
