@@ -969,11 +969,6 @@ impl<'buf> DbObjectReadBuffer<'buf> {
                 DbValue::IntervalYM(crate::OracleIntervalYM::from_buf(&bytes))
             }
             value if value.is_date_type() => {
-                if bytes.len() == 13 && bytes[11] & 0x80 != 0 {
-                    return Err(Error::not_implemented(
-                        "object timestamp with a time zone region",
-                    ));
-                }
                 DbValue::Timestamp(crate::OracleTimestamp::from_buf(&bytes))
             }
             crate::DB_TYPE_CLOB

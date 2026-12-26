@@ -36,4 +36,5 @@ mod timestamp;
 pub use interval_ds::OracleIntervalDS;
 pub use interval_ym::OracleIntervalYM;
 pub use number::OracleNumber;
+pub use timestamp::OracleTimeZone;
 pub use timestamp::OracleTimestamp;

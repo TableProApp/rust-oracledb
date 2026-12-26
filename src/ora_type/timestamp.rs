@@ -45,9 +45,37 @@ use crate::read_buffer::FromBuf;
 use crate::write_buffer::ToBuf;
 use crate::write_buffer::WriteBuffer;
 
+/// Represents the time zone stored with a TIMESTAMP WITH TIME ZONE value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OracleTimeZone {
+    /// The offset from UTC in minutes, positive to the east.
+    Offset(i16),
+
+    /// The number the database gives a named region. The names are listed in
+    /// V$TIMEZONE_NAMES.
+    Region(u16),
+}
+
+impl OracleTimeZone {
+    /// Reads the last two bytes of a TIMESTAMP WITH TIME ZONE value.
+    fn from_bytes(hour: u8, minute: u8) -> Self {
+        if hour & constants::TZ_REGION_FLAG != 0 {
+            let high = u16::from(hour & !constants::TZ_REGION_FLAG) << 6;
+            return Self::Region(high | u16::from(minute >> 2));
+        }
+        if hour == 0 && minute == 0 {
+            return Self::Offset(0);
+        }
+        let hours = i16::from(hour) - i16::from(constants::TZ_HOUR_OFFSET);
+        let minutes =
+            i16::from(minute) - i16::from(constants::TZ_MINUTE_OFFSET);
+        Self::Offset(hours * 60 + minutes)
+    }
+}
+
 /// Represents the value of DATE, TIMESTAMP, TIMESTAMP WITH LOCAL TIME ZONE and
 /// TIMESTAMP WITH TIME ZONE columns in the database.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy)]
 pub struct OracleTimestamp {
     year: i16,
     month: u8,
@@ -57,6 +85,21 @@ pub struct OracleTimestamp {
     second: u8,
     nanoseconds: u32,
     is_utc: bool,
+    time_zone: Option<OracleTimeZone>,
+}
+
+/// Compares the moment and not the time zone it was stored with.
+impl PartialEq for OracleTimestamp {
+    fn eq(&self, other: &Self) -> bool {
+        let parts = |value: &Self| {
+            (
+                (value.year, value.month, value.day),
+                (value.hour, value.minute, value.second),
+                (value.nanoseconds, value.is_utc),
+            )
+        };
+        parts(self) == parts(other)
+    }
 }
 
 impl Default for OracleTimestamp {
@@ -70,6 +113,7 @@ impl Default for OracleTimestamp {
             second: 0,
             nanoseconds: 0,
             is_utc: true,
+            time_zone: None,
         }
     }
 }
@@ -195,6 +239,7 @@ impl OracleTimestamp {
             second,
             nanoseconds,
             is_utc: false,
+            time_zone: None,
         };
         jiff::civil::DateTime::try_from(timestamp)?;
         Ok(timestamp)
@@ -226,6 +271,13 @@ impl OracleTimestamp {
     /// Returns the second of the timestamp.
     pub fn second(&self) -> u8 {
         self.second
+    }
+
+    /// Returns the time zone the value was stored with, for a value fetched
+    /// from a TIMESTAMP WITH TIME ZONE column. The date and time are in UTC
+    /// either way.
+    pub fn time_zone(&self) -> Option<OracleTimeZone> {
+        self.time_zone
     }
 
     /// Returns the year of the timestamp.
@@ -269,6 +321,8 @@ impl FromBuf for OracleTimestamp {
             nanoseconds = u32::from_be_bytes(buf[7..11].try_into().unwrap());
         }
         let is_utc = buf.len() == constants::ORA_TYPE_SIZE_TIMESTAMP_TZ;
+        let time_zone =
+            is_utc.then(|| OracleTimeZone::from_bytes(buf[11], buf[12]));
         Self {
             year: ((buf[0] as i16 - 100) * 100 + buf[1] as i16 - 100),
             month: buf[2],
@@ -278,6 +332,7 @@ impl FromBuf for OracleTimestamp {
             second: buf[6] - 1,
             nanoseconds,
             is_utc,
+            time_zone,
         }
     }
 }
@@ -415,5 +470,46 @@ impl TryFrom<OracleTimestamp> for chrono::NaiveDateTime {
                 ts.nanoseconds()
             ))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read(hour: u8, minute: u8) -> OracleTimestamp {
+        OracleTimestamp::from_buf(&[
+            120, 124, 1, 2, 3, 4, 6, 29, 205, 101, 0, hour, minute,
+        ])
+    }
+
+    #[test]
+    fn a_stored_offset_is_kept() {
+        let zone = |hour, minute| read(hour, minute).time_zone();
+
+        assert_eq!(zone(25, 90), Some(OracleTimeZone::Offset(330)));
+        assert_eq!(zone(15, 30), Some(OracleTimeZone::Offset(-330)));
+        assert_eq!(zone(20, 60), Some(OracleTimeZone::Offset(0)));
+        assert_eq!(zone(0, 0), Some(OracleTimeZone::Offset(0)));
+    }
+
+    #[test]
+    fn a_stored_region_is_kept_as_its_number() {
+        assert_eq!(
+            read(0x85, 0xf8).time_zone(),
+            Some(OracleTimeZone::Region(382))
+        );
+    }
+
+    #[test]
+    fn the_same_moment_in_two_zones_is_equal() {
+        assert_eq!(read(20, 60), read(25, 90));
+    }
+
+    #[test]
+    fn a_value_without_a_zone_has_none() {
+        let date = OracleTimestamp::from_buf(&[120, 124, 1, 2, 3, 4, 6]);
+
+        assert_eq!(date.time_zone(), None);
     }
 }

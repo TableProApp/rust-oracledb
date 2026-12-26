@@ -128,6 +128,7 @@ pub use crate::db_value::ToDbValue;
 pub use crate::ora_type::OracleIntervalDS;
 pub use crate::ora_type::OracleIntervalYM;
 pub use crate::ora_type::OracleNumber;
+pub use crate::ora_type::OracleTimeZone;
 pub use crate::ora_type::OracleTimestamp;
 
 // database types
