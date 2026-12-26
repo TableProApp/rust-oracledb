@@ -88,6 +88,9 @@ const TTC_END_USER_SECURITY_CONTEXT_HASH_KEY: &str = "ORCL_XS_AUTH_HASH";
 const BUF_BASE_CAPACITY: usize = 8 * 1024;
 const BUF_MAX_CAPACITY: usize = 64 * 1024;
 
+/// How deep types can hold one another.
+const MAX_DB_OBJECT_TYPE_DEPTH: u8 = 64;
+
 pub struct Client {
     transport: Transport,
     caps: capabilities::Capabilities,
@@ -96,6 +99,7 @@ pub struct Client {
     write_buf: Vec<u8>,
     combo_key: Option<Vec<u8>>,
     db_object_type_cache: DbObjectTypeCache,
+    db_object_type_depth: u8,
     charset_id: u16,
     ncharset_id: u16,
     statement_cache: StatementCache,
@@ -1220,6 +1224,7 @@ impl Client {
             write_buf: Vec::with_capacity(BUF_BASE_CAPACITY),
             combo_key: None,
             db_object_type_cache: DbObjectTypeCache::default(),
+            db_object_type_depth: 0,
             charset_id: 0,
             ncharset_id: 0,
             statement_cache: StatementCache::new(cache_size),
@@ -1259,7 +1264,13 @@ impl Client {
         client_ref: &ClientRef,
         db_object_type: Arc<DbObjectType>,
     ) -> Result<(), Error> {
-        db_object_type.populate(self, client_ref)?;
+        if self.db_object_type_depth == MAX_DB_OBJECT_TYPE_DEPTH {
+            return Err(Error::unexpected_result());
+        }
+        self.db_object_type_depth += 1;
+        let populated = db_object_type.populate(self, client_ref);
+        self.db_object_type_depth -= 1;
+        populated?;
         self.db_object_type_cache
             .insert_type(db_object_type.fqn(), db_object_type);
         Ok(())
@@ -1271,6 +1282,7 @@ impl Client {
         &mut self,
         auth_message: &mut AuthMessage,
     ) -> Result<DbInfo, Error> {
+        auth_message.verify_server()?;
         let db_info = DbInfo::new(self, auth_message);
         self.combo_key = auth_message.take_combo_key();
         let eusc_flags = auth_message

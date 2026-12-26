@@ -77,6 +77,21 @@ impl<'buf> ReadBuffer<'buf> {
         self.pos
     }
 
+    /// Checks that the buffer holds a number of values, before space for them
+    /// is allocated.
+    pub(crate) fn check_holds(
+        &self,
+        num_values: usize,
+        value_size: usize,
+    ) -> Result<(), Error> {
+        match num_values.checked_mul(value_size) {
+            Some(size) if size <= self.buf.len().saturating_sub(self.pos) => {
+                Ok(())
+            }
+            _ => Err(Error::out_of_data()),
+        }
+    }
+
     /// Creates a new ReadBuffer from the given slice.
     pub(crate) fn new(buf: &'buf [u8]) -> Self {
         Self { buf, pos: 0, big_chunks: true }

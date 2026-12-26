@@ -193,7 +193,7 @@ const SQL_GET_SHAPE_11_2: &str = r#"
         open :attrs_rc for
             select attr_no, attr_name, attr_type_mod, attr_type_name,
                 attr_type_owner, cast(null as varchar2(30))
-            from all_type_attrs
+            from sys.all_type_attrs
             where owner = t_Schema and type_name = t_Name
             order by attr_no;
         if t_IsRowType then
@@ -207,6 +207,9 @@ const SQL_GET_SHAPE_11_2: &str = r#"
         :schema := t_Schema;
         :name := t_Name;
     end;"#;
+
+// how deep attributes can be embedded in one another
+const MAX_EMBED_DEPTH: u8 = 64;
 
 // TDS types
 const TTC_OBJ_TDS_TYPE_BINARY_DOUBLE: u8 = 45;
@@ -286,6 +289,14 @@ struct DbObjectTypeDescriptorAttr {
 impl DbObjectTypeDescriptorAttr {
     /// Parses a single TDS descriptor attribute.
     fn parse(buf: &mut ReadBuffer) -> Result<Option<Self>, Error> {
+        Self::parse_nested(buf, 0)
+    }
+
+    /// Parses an attribute that is embedded in a number of others.
+    fn parse_nested(
+        buf: &mut ReadBuffer,
+        depth: u8,
+    ) -> Result<Option<Self>, Error> {
         let attr_type = loop {
             let attr_type = buf.read_u8()?;
             if attr_type == TTC_OBJ_TDS_TYPE_EMBED_ADT_INFO {
@@ -362,7 +373,10 @@ impl DbObjectTypeDescriptorAttr {
                 }
             }
             TTC_OBJ_TDS_TYPE_START_EMBED_ADT => {
-                while Self::parse(buf)?.is_some() {}
+                if depth == MAX_EMBED_DEPTH {
+                    return Err(Error::unexpected_result());
+                }
+                while Self::parse_nested(buf, depth + 1)?.is_some() {}
                 constants::ORA_TYPE_NUM_OBJECT
             }
             TTC_OBJ_TDS_TYPE_END_EMBED_ADT => return Ok(None),
@@ -1008,5 +1022,22 @@ impl PartialEq for DbObjectType {
     /// Compares the identity of cached type instances.
     fn eq(&self, other: &Self) -> bool {
         std::ptr::eq(self, other)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attributes_embedded_too_deep_are_refused() {
+        let parse = |depth: usize| {
+            let mut bytes = vec![TTC_OBJ_TDS_TYPE_START_EMBED_ADT; depth];
+            bytes.extend(vec![TTC_OBJ_TDS_TYPE_END_EMBED_ADT; depth]);
+            DbObjectTypeDescriptorAttr::parse(&mut ReadBuffer::new(&bytes))
+                .map(|attr| attr.is_some())
+        };
+        assert!(parse(3).unwrap());
+        assert!(parse(100_000).is_err());
     }
 }

@@ -100,6 +100,7 @@ impl VectorData {
     ) -> Result<Self, Error> {
         match vector_format {
             VectorStorageFormat::Float32 => {
+                buf.check_holds(num_elements, 4)?;
                 let mut values = Vec::with_capacity(num_elements);
                 for _ in 0..num_elements {
                     values.push(f32::from_buf(&buf.read_bytes(4)?));
@@ -107,6 +108,7 @@ impl VectorData {
                 Ok(Self::Float32(values))
             }
             VectorStorageFormat::Float64 => {
+                buf.check_holds(num_elements, 8)?;
                 let mut values = Vec::with_capacity(num_elements);
                 for _ in 0..num_elements {
                     values.push(f64::from_buf(&buf.read_bytes(8)?));
@@ -114,6 +116,7 @@ impl VectorData {
                 Ok(Self::Float64(values))
             }
             VectorStorageFormat::Int8 => {
+                buf.check_holds(num_elements, 1)?;
                 let mut values = Vec::with_capacity(num_elements);
                 for _ in 0..num_elements {
                     values.push(buf.read_i8()?);
@@ -122,6 +125,7 @@ impl VectorData {
             }
             VectorStorageFormat::Binary => {
                 let byte_count = num_elements / 8;
+                buf.check_holds(byte_count, 1)?;
                 let mut values = Vec::with_capacity(byte_count);
                 for _ in 0..byte_count {
                     values.push(buf.read_u8()?);
@@ -351,5 +355,20 @@ impl ToBuf for Vector {
         self.encode(&mut encode_buf)?;
         buf.write_qlocator(&encode_buf);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_vector_longer_than_its_data_is_refused() {
+        for format in 2..=5 {
+            let mut bytes = vec![VECTOR_MAGIC_BYTE, 0, 0, 0, format];
+            bytes.extend(u32::MAX.to_be_bytes());
+            bytes.extend([0; 16]);
+            assert!(Vector::decode(&mut ReadBuffer::new(&bytes)).is_err());
+        }
     }
 }

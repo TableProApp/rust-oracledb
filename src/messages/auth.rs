@@ -32,6 +32,7 @@
 // -----------------------------------------------------------------------------
 
 use std::collections::HashMap;
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 use aes::cipher::BlockModeDecrypt;
@@ -146,6 +147,11 @@ fn get_derived_key(
     pbkdf2::pbkdf2_hmac::<sha2::Sha512>(key, salt, iterations, derived_key);
 }
 
+/// The iterations a server can ask for. Fewer would make the password easy to
+/// guess from the exchange, more would keep the client busy for hours.
+const VERIFIER_ITERATIONS: RangeInclusive<u32> = 4096..=10_000_000;
+const COMBO_KEY_ITERATIONS: RangeInclusive<u32> = 3..=10_000_000;
+
 pub struct AuthMessage {
     pub session_data: HashMap<String, String>,
     pairs: Vec<Pair>,
@@ -253,6 +259,39 @@ impl AuthMessage {
         }
     }
 
+    /// Returns the number of iterations the server asks for.
+    fn get_iterations(
+        &self,
+        key: &str,
+        allowed: RangeInclusive<u32>,
+    ) -> Result<u32, Error> {
+        self.session_data
+            .get(key)
+            .and_then(|value| value.parse().ok())
+            .filter(|iterations| allowed.contains(iterations))
+            .ok_or_else(Error::unexpected_result)
+    }
+
+    /// Checks that the server knows the password too, which it shows by
+    /// encrypting its response with the key both sides derived.
+    pub(crate) fn verify_server(&self) -> Result<(), Error> {
+        let Some(combo_key) = &self.combo_key else {
+            return Ok(());
+        };
+        let response = self
+            .session_data
+            .get("AUTH_SVR_RESPONSE")
+            .and_then(|value| base16ct::mixed::decode_vec(value).ok())
+            .filter(|response| response.len().is_multiple_of(16))
+            .ok_or_else(Error::unexpected_result)?;
+        let mut plain_text = vec![0u8; response.len()];
+        decrypt_cbc(combo_key, &response, &mut plain_text);
+        match plain_text.get(16..32) {
+            Some(b"SERVER_TO_CLIENT") => Ok(()),
+            _ => Err(Error::unexpected_result()),
+        }
+    }
+
     /// Generates the password verifier and the various keys required by the
     /// server for validation.
     fn generate_verifier(
@@ -279,12 +318,10 @@ impl AuthMessage {
             password_hash.extend([0u8; 8]);
             password_hash
         } else if is_12c {
-            let iterations: u32 = self
-                .session_data
-                .get("AUTH_PBKDF2_VGEN_COUNT")
-                .unwrap()
-                .parse()
-                .unwrap();
+            let iterations = self.get_iterations(
+                "AUTH_PBKDF2_VGEN_COUNT",
+                VERIFIER_ITERATIONS,
+            )?;
             let mut salt = verifier_data.to_vec();
             salt.extend(b"AUTH_PBKDF2_SPEEDY_KEY");
             get_derived_key(
@@ -354,12 +391,10 @@ impl AuthMessage {
             let temp_key_str = base16ct::upper::encode_string(&raw_temp_key);
             let temp_key = temp_key_str.as_bytes();
             let mut combo_key = vec![0u8; 32];
-            let iterations: u32 = self
-                .session_data
-                .get("AUTH_PBKDF2_SDER_COUNT")
-                .unwrap()
-                .parse()
-                .unwrap();
+            let iterations = self.get_iterations(
+                "AUTH_PBKDF2_SDER_COUNT",
+                COMBO_KEY_ITERATIONS,
+            )?;
             let salt = base16ct::upper::decode_vec(&csk_salt).unwrap();
             get_derived_key(temp_key, &salt, iterations, &mut combo_key);
             combo_key.truncate(key_len);
@@ -759,6 +794,48 @@ impl Message for AuthMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn message(combo_key: &[u8], key: &str, value: &str) -> AuthMessage {
+        let mut message = AuthMessage::new();
+        message.set_combo_key(combo_key);
+        message.session_data.insert(key.to_owned(), value.to_owned());
+        message
+    }
+
+    #[test]
+    fn a_server_that_does_not_know_the_password_is_refused() {
+        let mut plain_text = [7u8; 48];
+        plain_text[16..32].copy_from_slice(b"SERVER_TO_CLIENT");
+        for key_len in [16, 24, 32] {
+            let mut response = [0u8; 48];
+            encrypt_cbc(&vec![1; key_len], &plain_text, &mut response);
+            let response = base16ct::upper::encode_string(&response);
+            let verify = |key: u8, value: &str| {
+                message(&vec![key; key_len], "AUTH_SVR_RESPONSE", value)
+                    .verify_server()
+            };
+            assert!(verify(1, &response).is_ok());
+            assert!(verify(2, &response).is_err());
+            assert!(verify(1, "").is_err());
+            assert!(verify(1, "00").is_err());
+        }
+        assert!(message(&[1; 32], "OTHER", "").verify_server().is_err());
+    }
+
+    #[test]
+    fn iterations_out_of_range_are_refused() {
+        for (value, taken) in [
+            ("4096", Some(4096)),
+            ("1", None),
+            ("4294967295", None),
+            ("x", None),
+        ] {
+            let message = message(&[1; 32], "COUNT", value);
+            let iterations =
+                message.get_iterations("COUNT", VERIFIER_ITERATIONS);
+            assert_eq!(iterations.ok(), taken);
+        }
+    }
 
     #[test]
     fn a_10g_hash_is_the_one_the_database_stores() {
