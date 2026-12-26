@@ -999,7 +999,14 @@ impl Client {
                 ExecuteMessage::new(statement, params, parse_only);
             let response =
                 self.process_message_with_row_sink(&mut message, row_sink)?;
-            row_sink.populate_pending_db_object_types(self, client_ref)?;
+            if let Err(e) =
+                row_sink.populate_pending_db_object_types(self, client_ref)
+            {
+                // Executing it again would need the types that are missing.
+                self.statement_cache.close_cursor(statement);
+                statement.clear_state();
+                return Err(e);
+            }
             Ok(response)
         }
     }

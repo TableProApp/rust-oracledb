@@ -338,8 +338,10 @@ impl Statement {
 impl Drop for Statement {
     fn drop(&mut self) {
         if self.return_on_drop {
-            let mut client = self.client_ref.lock().unwrap();
-            client.return_statement(&self.statement);
+            // A panic here while another one unwinds would abort the process.
+            if let Ok(mut client) = self.client_ref.lock() {
+                client.return_statement(&self.statement);
+            }
         }
     }
 }
