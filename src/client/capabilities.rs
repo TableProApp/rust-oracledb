@@ -136,6 +136,8 @@ pub struct Capabilities {
     supports_end_user_security_context: bool,
     supports_end_user_security_context_hash: bool,
     supports_ha_readiness: bool,
+    supports_big_chunks: bool,
+    pads_session_keys: bool,
 }
 
 impl Capabilities {
@@ -158,6 +160,12 @@ impl Capabilities {
             self.ttc_field_version = caps[CCAP_IX_FIELD_VERSION];
             self.compile_caps[CCAP_IX_FIELD_VERSION] = self.ttc_field_version;
         }
+        self.pads_session_keys = caps
+            .get(CCAP_IX_LOGON_TYPES)
+            .is_some_and(|types| types & CCAP_VAL_O5LOGON_NP == 0);
+        self.supports_big_chunks = caps
+            .get(CCAP_IX_TTC3)
+            .is_some_and(|flags| flags & CCAP_VAL_BIG_CHUNK_CLR != 0);
         if caps.len() > CCAP_IX_TTC4
             && caps[CCAP_IX_TTC4] & CCAP_VAL_EXPLICIT_BOUNDARY != 0
         {
@@ -178,12 +186,13 @@ impl Capabilities {
     }
 
     pub fn adjust_for_server_runtime_caps(&mut self, caps: &[u8]) {
-        if caps[RCAP_IX_TTC] & RCAP_VAL_TTC_32K != 0 {
+        let ttc_flags = caps.get(RCAP_IX_TTC).copied().unwrap_or_default();
+        if ttc_flags & RCAP_VAL_TTC_32K != 0 {
             self.max_string_size = 32767;
         } else {
             self.max_string_size = 4000;
         }
-        if caps[RCAP_IX_TTC] & RCAP_VAL_TTC_SESSION_STATE_OPS == 0 {
+        if ttc_flags & RCAP_VAL_TTC_SESSION_STATE_OPS == 0 {
             self.supports_request_boundaries = false;
         }
     }
@@ -273,6 +282,8 @@ impl Capabilities {
             supports_end_user_security_context: false,
             supports_end_user_security_context_hash: false,
             supports_ha_readiness: false,
+            supports_big_chunks: true,
+            pads_session_keys: false,
         };
         caps.init_compile_caps();
         caps.init_runtime_caps();
@@ -315,6 +326,17 @@ impl Capabilities {
     /// Returns whether the server supports the HA readiness integration.
     pub fn supports_ha_readiness(&self) -> bool {
         self.supports_ha_readiness
+    }
+
+    /// Returns whether the chunks of a long value give their length as a
+    /// variable length integer. Before Oracle Database 12.1 it is one byte.
+    pub fn supports_big_chunks(&self) -> bool {
+        self.supports_big_chunks
+    }
+
+    /// Returns whether the session keys of an 11G verifier are padded.
+    pub fn pads_session_keys(&self) -> bool {
+        self.pads_session_keys
     }
 
     /// Returns whether the connection supports setting request boundaries.

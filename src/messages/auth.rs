@@ -58,10 +58,13 @@ use crate::response::Response;
 use crate::transport::Transport;
 use crate::write_buffer::WriteBuffer;
 
+type Aes128CbcDec = cbc::Decryptor<aes::Aes128>;
+type Aes128CbcEnc = cbc::Encryptor<aes::Aes128>;
 type Aes192CbcDec = cbc::Decryptor<aes::Aes192>;
 type Aes192CbcEnc = cbc::Encryptor<aes::Aes192>;
 type Aes256CbcDec = cbc::Decryptor<aes::Aes256>;
 type Aes256CbcEnc = cbc::Encryptor<aes::Aes256>;
+type DesCbcEnc = cbc::Encryptor<des::Des>;
 
 struct Pair {
     key: String,
@@ -77,35 +80,61 @@ impl Pair {
 
 fn decrypt_cbc(key: &[u8], encrypted_text: &[u8], plain_text: &mut [u8]) {
     let iv = [0u8; 16];
-    if key.len() == 24 {
-        Aes192CbcDec::new_from_slices(key, &iv)
-            .unwrap()
-            .decrypt_padded_b2b::<NoPadding>(
-                encrypted_text,
-                &mut plain_text[..encrypted_text.len()],
-            )
-            .unwrap();
-    } else {
-        Aes256CbcDec::new_from_slices(key, &iv)
+    let plain_text = &mut plain_text[..encrypted_text.len()];
+    match key.len() {
+        16 => Aes128CbcDec::new_from_slices(key, &iv)
             .unwrap()
             .decrypt_padded_b2b::<NoPadding>(encrypted_text, plain_text)
-            .unwrap();
-    }
+            .unwrap(),
+        24 => Aes192CbcDec::new_from_slices(key, &iv)
+            .unwrap()
+            .decrypt_padded_b2b::<NoPadding>(encrypted_text, plain_text)
+            .unwrap(),
+        _ => Aes256CbcDec::new_from_slices(key, &iv)
+            .unwrap()
+            .decrypt_padded_b2b::<NoPadding>(encrypted_text, plain_text)
+            .unwrap(),
+    };
 }
 
 fn encrypt_cbc(key: &[u8], plain_text: &[u8], encrypted_text: &mut [u8]) {
     let iv = [0u8; 16];
-    if key.len() == 24 {
-        Aes192CbcEnc::new_from_slices(key, &iv)
+    match key.len() {
+        16 => Aes128CbcEnc::new_from_slices(key, &iv)
             .unwrap()
             .encrypt_padded_b2b::<NoPadding>(plain_text, encrypted_text)
-            .unwrap();
-    } else {
-        Aes256CbcEnc::new_from_slices(key, &iv)
+            .unwrap(),
+        24 => Aes192CbcEnc::new_from_slices(key, &iv)
             .unwrap()
             .encrypt_padded_b2b::<NoPadding>(plain_text, encrypted_text)
+            .unwrap(),
+        _ => Aes256CbcEnc::new_from_slices(key, &iv)
+            .unwrap()
+            .encrypt_padded_b2b::<NoPadding>(plain_text, encrypted_text)
+            .unwrap(),
+    };
+}
+
+/// Returns the 10G hash of a password: the last block of the name and the
+/// password, in upper case, encrypted under a fixed key and then once more
+/// under the last block that gave.
+fn get_10g_hash(user: &str, password: &str) -> [u8; 8] {
+    let mut plain_text: Vec<u8> = format!("{user}{password}")
+        .to_uppercase()
+        .encode_utf16()
+        .flat_map(u16::to_be_bytes)
+        .collect();
+    plain_text.resize(plain_text.len().next_multiple_of(8), 0);
+    let mut key = [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef];
+    let mut encrypted_text = vec![0u8; plain_text.len()];
+    for _ in 0..2 {
+        DesCbcEnc::new_from_slices(&key, &[0u8; 8])
+            .unwrap()
+            .encrypt_padded_b2b::<NoPadding>(&plain_text, &mut encrypted_text)
             .unwrap();
+        key.copy_from_slice(&encrypted_text[encrypted_text.len() - 8..]);
     }
+    key
 }
 
 fn get_derived_key(
@@ -226,8 +255,14 @@ impl AuthMessage {
 
     /// Generates the password verifier and the various keys required by the
     /// server for validation.
-    fn generate_verifier(&mut self, auth_type: &AuthType) {
-        // create password hash; the 11g verifier uses SHA-1 (padded to a 24
+    fn generate_verifier(
+        &mut self,
+        auth_type: &AuthType,
+        user: &str,
+        pads_session_keys: bool,
+    ) -> Result<(), Error> {
+        // create password hash; the 10g verifier uses DES (padded to a 16
+        // byte AES-128 key), the 11g verifier uses SHA-1 (padded to a 24
         // byte AES-192 key), whereas the 12c verifier uses PBKDF2/SHA-512
         let mut password_key = [0u8; 64];
         let password_bytes = auth_type.get_password_bytes();
@@ -236,7 +271,14 @@ impl AuthMessage {
         )
         .unwrap();
         let is_12c = self.verifier_type == constants::VERIFIER_TYPE_12C;
-        let password_hash = if is_12c {
+        let is_10g = self.verifier_type == constants::VERIFIER_TYPE_10G;
+        let password_hash = if is_10g {
+            let password = String::from_utf8_lossy(&password_bytes);
+            let mut password_hash =
+                get_10g_hash(user.trim_matches('"'), &password).to_vec();
+            password_hash.extend([0u8; 8]);
+            password_hash
+        } else if is_12c {
             let iterations: u32 = self
                 .session_data
                 .get("AUTH_PBKDF2_VGEN_COUNT")
@@ -270,6 +312,20 @@ impl AuthMessage {
         )
         .unwrap();
         let session_key_len = server_session_key.len();
+        let key_len = match self.verifier_type {
+            constants::VERIFIER_TYPE_10G => 16,
+            constants::VERIFIER_TYPE_12C => 32,
+            _ => 24,
+        };
+        // servers that predate the salt derive the combo key with MD5
+        let csk_salt = self.session_data.get("AUTH_PBKDF2_CSK_SALT").cloned();
+        let min_len = key_len + if csk_salt.is_none() { 16 } else { 0 };
+        if (is_12c && csk_salt.is_none())
+            || session_key_len < min_len
+            || !session_key_len.is_multiple_of(16)
+        {
+            return Err(Error::unexpected_result());
+        }
         let mut session_key_part_a = vec![0u8; session_key_len];
         decrypt_cbc(
             &password_hash,
@@ -280,22 +336,19 @@ impl AuthMessage {
         // generate second half of session key
         let mut session_key_part_b = vec![0u8; session_key_len];
         rand::rng().fill(&mut session_key_part_b[..]);
+        if pads_session_keys
+            && csk_salt.is_none()
+            && !is_10g
+            && session_key_len == 48
+        {
+            session_key_part_b[40..].fill(8);
+        }
         let mut session_key = vec![0; session_key_len];
         encrypt_cbc(&password_hash, &session_key_part_b, &mut session_key);
         self.add_pair_binary("AUTH_SESSKEY", &session_key, 1);
 
         // generate combo key
-        let combo_key = if session_key_len == 48 {
-            let mut buf = [0u8; 24];
-            for i in 16..40 {
-                buf[i - 16] = session_key_part_a[i] ^ session_key_part_b[i];
-            }
-            let mut combo_key = md5::Md5::digest(&buf[..16]).to_vec();
-            combo_key.extend(md5::Md5::digest(&buf[16..]));
-            combo_key.truncate(24);
-            combo_key
-        } else {
-            let key_len = if is_12c { 32 } else { 24 };
+        let combo_key = if let Some(csk_salt) = csk_salt {
             let mut raw_temp_key = session_key_part_b[..key_len].to_vec();
             raw_temp_key.extend_from_slice(&session_key_part_a[..key_len]);
             let temp_key_str = base16ct::upper::encode_string(&raw_temp_key);
@@ -307,11 +360,18 @@ impl AuthMessage {
                 .unwrap()
                 .parse()
                 .unwrap();
-            let salt = base16ct::upper::decode_vec(
-                self.session_data.get("AUTH_PBKDF2_CSK_SALT").unwrap(),
-            )
-            .unwrap();
+            let salt = base16ct::upper::decode_vec(&csk_salt).unwrap();
             get_derived_key(temp_key, &salt, iterations, &mut combo_key);
+            combo_key.truncate(key_len);
+            combo_key
+        } else {
+            let mixed: Vec<u8> = (16..16 + key_len)
+                .map(|i| session_key_part_a[i] ^ session_key_part_b[i])
+                .collect();
+            let mut combo_key: Vec<u8> = mixed
+                .chunks(16)
+                .flat_map(|chunk| md5::Md5::digest(chunk).to_vec())
+                .collect();
             combo_key.truncate(key_len);
             combo_key
         };
@@ -329,6 +389,7 @@ impl AuthMessage {
         // encrypt passwords and store combo key for later use
         self.encrypt_passwords(auth_type, &combo_key);
         self.combo_key = Some(combo_key);
+        Ok(())
     }
 
     /// Returns the alter session statement that is sent during the initial
@@ -588,6 +649,7 @@ impl Message for AuthMessage {
                 if !matches!(
                     flags,
                     constants::VERIFIER_TYPE_12C
+                        | constants::VERIFIER_TYPE_10G
                         | constants::VERIFIER_TYPE_11G_1
                         | constants::VERIFIER_TYPE_11G_2
                 ) {
@@ -602,7 +664,7 @@ impl Message for AuthMessage {
         Ok(())
     }
 
-    fn pre_process(&mut self, client: &mut Client) {
+    fn pre_process(&mut self, client: &mut Client) -> Result<(), Error> {
         let auth_type = client.config().get_auth_type();
         let is_password = auth_type.is_password();
         if !is_password
@@ -624,7 +686,9 @@ impl Message for AuthMessage {
             self.encrypt_passwords(auth_type, &combo_key);
         } else if !self.phase_one {
             if is_password {
-                self.generate_verifier(auth_type);
+                let user = client.config().user().unwrap_or_default();
+                let pads_session_keys = client.pads_session_keys();
+                self.generate_verifier(auth_type, user, pads_session_keys)?;
             }
             self.add_pair(
                 "SESSION_CLIENT_CHARSET",
@@ -660,6 +724,7 @@ impl Message for AuthMessage {
                 self.add_pair("PROXY_CLIENT_NAME", proxy_user, 0);
             }
         }
+        Ok(())
     }
 
     fn resend_needed(&self) -> bool {
@@ -688,5 +753,21 @@ impl Message for AuthMessage {
             self.write_pair(buf, pair);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_10g_hash_is_the_one_the_database_stores() {
+        for (user, password, hash) in [
+            ("scott", "TIGER", "F894844C34402B67"),
+            ("username", "password", "872805F3F4C83365"),
+        ] {
+            let actual = get_10g_hash(user, password);
+            assert_eq!(base16ct::upper::encode_string(&actual), hash);
+        }
     }
 }

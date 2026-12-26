@@ -455,12 +455,50 @@ impl Metadata {
         }
     }
 
+    /// Writes the metadata of a value to fetch to the buffer. Before Oracle
+    /// Database 12.1 a CLOB is not returned as LONG but as LONG VARCHAR, and
+    /// a longer buffer than this crashes the server on an empty one.
+    pub(crate) fn write_define_to_buf(
+        &self,
+        buf: &mut WriteBuffer,
+        client: &Client,
+    ) {
+        if self.db_type.ora_type_num == constants::ORA_TYPE_NUM_LONG
+            && !client
+                .supports_ttc_field_version(constants::TTC_FIELD_VERSION_12_1)
+        {
+            self.write_to_buf_as(
+                buf,
+                client,
+                constants::ORA_TYPE_NUM_LONG_VARCHAR,
+                0x3fff_ffff,
+            );
+        } else {
+            self.write_to_buf(buf, client);
+        }
+    }
+
     /// Writes the metadata to the buffer.
     pub(crate) fn write_to_buf(&self, buf: &mut WriteBuffer, client: &Client) {
+        self.write_to_buf_as(
+            buf,
+            client,
+            self.db_type.ora_type_num,
+            self.buffer_size(),
+        );
+    }
+
+    /// Writes the metadata to the buffer with the given type and size.
+    fn write_to_buf_as(
+        &self,
+        buf: &mut WriteBuffer,
+        client: &Client,
+        ora_type_num: u16,
+        mut buffer_size: u32,
+    ) {
         let mut cont_flag: u64 = 0;
         let mut lob_prefetch_length: u32 = 0;
-        let mut buffer_size = self.buffer_size();
-        match self.db_type.ora_type_num {
+        match ora_type_num {
             // For LOB locators the protocol expects the LOB prefetch flag
             // to be set even when no prefetching is requested (length = 0).
             constants::ORA_TYPE_NUM_BLOB | constants::ORA_TYPE_NUM_CLOB => {
@@ -483,7 +521,7 @@ impl Metadata {
             _ => {}
         };
 
-        buf.write_u8(self.db_type.ora_type_num.try_into().unwrap());
+        buf.write_u8(ora_type_num.try_into().unwrap());
         buf.write_u8(constants::TTC_BIND_FLAG_USE_INDICATORS);
         buf.write_u8(0); // precision must always be zero
         buf.write_u8(0); // scale must always be zero

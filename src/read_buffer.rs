@@ -37,6 +37,7 @@ use crate::utils;
 pub(crate) struct ReadBuffer<'buf> {
     buf: &'buf [u8],
     pos: usize,
+    big_chunks: bool,
 }
 
 impl<'buf> ReadBuffer<'buf> {
@@ -78,7 +79,13 @@ impl<'buf> ReadBuffer<'buf> {
 
     /// Creates a new ReadBuffer from the given slice.
     pub(crate) fn new(buf: &'buf [u8]) -> Self {
-        Self { buf, pos: 0 }
+        Self { buf, pos: 0, big_chunks: true }
+    }
+
+    /// Sets how the chunks of a long value give their length.
+    pub(crate) fn with_big_chunks(mut self, big_chunks: bool) -> Self {
+        self.big_chunks = big_chunks;
+        self
     }
 
     /// Reads the specified number of bytes from the buffer. An error is
@@ -119,7 +126,11 @@ impl<'buf> ReadBuffer<'buf> {
         } else {
             let mut output = Vec::<u8>::new();
             loop {
-                let num_bytes = self.read_ub4()?;
+                let num_bytes = if self.big_chunks {
+                    self.read_ub4()?
+                } else {
+                    self.read_u8()?.into()
+                };
                 if num_bytes == 0 {
                     break;
                 }

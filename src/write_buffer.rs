@@ -35,6 +35,7 @@ use crate::error::Error;
 
 pub struct WriteBuffer {
     buf: Vec<u8>,
+    big_chunks: bool,
 }
 
 impl WriteBuffer {
@@ -68,7 +69,13 @@ impl WriteBuffer {
 
     /// Creates a new ReadBuffer from the specified owned bytes.
     pub fn from_owned_bytes(buf: Vec<u8>) -> Self {
-        Self { buf }
+        Self { buf, big_chunks: true }
+    }
+
+    /// Sets how the chunks of a long value give their length.
+    pub fn with_big_chunks(mut self, big_chunks: bool) -> Self {
+        self.big_chunks = big_chunks;
+        self
     }
 
     /// Returns a reference to the buffer contents.
@@ -83,7 +90,7 @@ impl WriteBuffer {
 
     /// Creates a new instance.
     pub fn new() -> Self {
-        Self { buf: Vec::<u8>::new() }
+        Self { buf: Vec::<u8>::new(), big_chunks: true }
     }
 
     /// Reserves the specified number of bytes in the buffer for later use. The
@@ -127,15 +134,28 @@ impl WriteBuffer {
         } else {
             self.write_u8(constants::TTC_LONG_LENGTH_INDICATOR);
             let mut remaining_data = value;
+            let max_chunk_len = if self.big_chunks {
+                constants::TTC_CHUNK_SIZE
+            } else {
+                constants::TTC_SMALL_CHUNK_SIZE
+            };
             while num_bytes > 0 {
-                let chunk_len =
-                    std::cmp::min(num_bytes, constants::TTC_CHUNK_SIZE);
-                self.write_ub4(chunk_len.try_into().unwrap());
+                let chunk_len = num_bytes.min(max_chunk_len);
+                self.write_chunk_length(chunk_len);
                 self.buf.extend(&remaining_data[..chunk_len]);
                 remaining_data = &remaining_data[chunk_len..];
                 num_bytes -= chunk_len;
             }
-            self.write_ub4(0);
+            self.write_chunk_length(0);
+        }
+    }
+
+    /// Writes the length of a chunk of a long value.
+    fn write_chunk_length(&mut self, length: usize) {
+        if self.big_chunks {
+            self.write_ub4(length.try_into().unwrap());
+        } else {
+            self.write_u8(length.try_into().unwrap());
         }
     }
 

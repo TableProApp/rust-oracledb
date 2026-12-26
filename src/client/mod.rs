@@ -132,7 +132,7 @@ impl Client {
         message: &mut impl Message,
         row_sink: &mut impl RowSink,
     ) -> Result<Response, Error> {
-        message.pre_process(self);
+        message.pre_process(self)?;
         self.send_message(message)?;
         self.receive_response(message, row_sink)
     }
@@ -255,13 +255,13 @@ impl Client {
         let mut resp = Response::new();
         self.receive_packets(buf, &mut resp)?;
         message.pre_deserialize(self, &mut resp);
-        let mut reader = ReadBuffer::new(buf);
+        let mut reader = self.reader(buf);
         while let Err(e) =
             message.deserialize(self, &mut resp, &mut reader, row_sink)
         {
             if e.is_out_of_data() {
                 self.receive_packets(buf, &mut resp)?;
-                reader = ReadBuffer::new(buf);
+                reader = self.reader(buf);
                 resp.restore_buf_pos(&mut reader);
                 continue;
             }
@@ -272,7 +272,7 @@ impl Client {
             resp.reset();
             self.send_message(&mut FlushOutBindsMessage)?;
             self.receive_packets(buf, &mut resp)?;
-            let mut reader = ReadBuffer::new(buf);
+            let mut reader = self.reader(buf);
             message.deserialize(self, &mut resp, &mut reader, row_sink)?;
         }
         if let Some(session_info) = resp.take_session_info() {
@@ -410,6 +410,13 @@ impl Client {
     /// allocation.
     fn take_write_buf(&mut self) -> WriteBuffer {
         WriteBuffer::from_owned_bytes(std::mem::take(&mut self.write_buf))
+            .with_big_chunks(self.caps.supports_big_chunks())
+    }
+
+    /// Returns a reader for a response, in the format in which the server
+    /// writes long values.
+    fn reader<'buf>(&self, buf: &'buf [u8]) -> ReadBuffer<'buf> {
+        ReadBuffer::new(buf).with_big_chunks(self.caps.supports_big_chunks())
     }
 
     /// Called when an unrecoverable error has taken place and the connection
@@ -753,6 +760,12 @@ impl Client {
         self.send_full_security_context = true;
     }
 
+    /// Returns whether session keys are padded, as they are by servers that
+    /// predate Oracle Database 11.2.0.2.
+    pub(crate) fn pads_session_keys(&self) -> bool {
+        self.caps.pads_session_keys()
+    }
+
     /// Closes the connection to the database.
     pub(crate) fn close(&mut self) -> Result<(), Error> {
         self.db_object_type_cache.clear();
@@ -859,7 +872,9 @@ impl Client {
             connect_message.protocol_version,
             connect_message.protocol_flags,
         );
-        self.transport.set_full_packet_size();
+        if connect_message.protocol_version >= constants::PROTOCOL_VERSION_12 {
+            self.transport.set_full_packet_size();
+        }
         self.drcp_enabled = description.uses_drcp();
         Ok(())
     }
