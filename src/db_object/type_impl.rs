@@ -156,6 +156,58 @@ const SQL_GET_SHAPE: &str = r#"
         end if;
     end;"#;
 
+/// Oracle Database 11.2 has a get_type_shape() that takes the schema and name
+/// apart and returns no attributes. It also has no all_plsql_types, so a type
+/// declared in a package is not found.
+const SQL_GET_SHAPE_11_2: &str = r#"
+    declare
+        t_FullName                  varchar2(400) := :full_name;
+        t_IsRowType                 boolean;
+        t_Package                   varchar2(30);
+        t_Link                      varchar2(128);
+        t_NextPos                   binary_integer;
+        t_Schema                    varchar2(30);
+        t_Name                      varchar2(38);
+        t_RetVal                    binary_integer := 0;
+        t_Oid                       raw(16);
+        t_Version                   binary_integer;
+        t_Tds                       long raw;
+        t_Lds                       long raw;
+    begin
+        t_IsRowType := t_FullName like '%\%ROWTYPE' escape '\';
+        if t_IsRowType then
+            t_FullName := substr(t_FullName, 1, length(t_FullName) - 8);
+        end if;
+        dbms_utility.name_tokenize(t_FullName, t_Schema, t_Name, t_Package,
+            t_Link, t_NextPos);
+        if t_Name is null then
+            t_Name := t_Schema;
+            t_Schema := sys_context('USERENV', 'CURRENT_SCHEMA');
+        end if;
+        if t_Package is not null then
+            t_RetVal := 1001;
+        elsif not t_IsRowType then
+            t_RetVal := dbms_pickler.get_type_shape(t_Schema, t_Name, t_Oid,
+                t_Version, t_Tds, t_Lds);
+        end if;
+        open :attrs_rc for
+            select attr_no, attr_name, attr_type_mod, attr_type_name,
+                attr_type_owner, cast(null as varchar2(30))
+            from all_type_attrs
+            where owner = t_Schema and type_name = t_Name
+            order by attr_no;
+        if t_IsRowType then
+            t_Name := t_Name || '%ROWTYPE';
+        end if;
+        :ret_val := t_RetVal;
+        :oid := t_Oid;
+        :version := t_Version;
+        :tds := t_Tds;
+        :package_name := null;
+        :schema := t_Schema;
+        :name := t_Name;
+    end;"#;
+
 // TDS types
 const TTC_OBJ_TDS_TYPE_BINARY_DOUBLE: u8 = 45;
 const TTC_OBJ_TDS_TYPE_BINARY_FLOAT: u8 = 37;
@@ -654,7 +706,14 @@ impl DbObjectTypeBody {
             ("schema", &crate::DB_TYPE_VARCHAR),
             ("name", &crate::DB_TYPE_VARCHAR),
         ]);
-        client.execute_internal(SQL_GET_SHAPE, params, client_ref)
+        let sql = if client
+            .supports_ttc_field_version(constants::TTC_FIELD_VERSION_12_1)
+        {
+            SQL_GET_SHAPE
+        } else {
+            SQL_GET_SHAPE_11_2
+        };
+        client.execute_internal(sql, params, client_ref)
     }
 
     /// Looks up the shape by calling dbms_pickler.get_type_shape().
