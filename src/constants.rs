@@ -327,6 +327,7 @@ pub const TTC_LOB_OPEN_READ_ONLY: u64 = 11;
 pub const TTC_DURATION_SESSION: u32 = 10;
 
 // LOB locator constants (offsets/flags)
+pub const TTC_LOB_LOC_FIXED_SIZE: usize = 16;
 pub const TTC_LOB_LOC_OFFSET_FLAG_1: usize = 4;
 pub const TTC_LOB_LOC_OFFSET_FLAG_3: usize = 6;
 pub const TTC_LOB_LOC_OFFSET_FLAG_4: usize = 7;

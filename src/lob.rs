@@ -274,6 +274,16 @@ impl Lob {
         Ok(message.returned_bool())
     }
 
+    /// Returns the directory name and the file name a BFILE refers to.
+    pub fn file_name(&self) -> Result<(String, String), Error> {
+        if !self.is_bfile() {
+            return Err(Error::operation_only_supported_on_bfile());
+        }
+        bfile_names(&self.locator).ok_or_else(|| {
+            Error::internal_error("BFILE locator without a file name")
+        })
+    }
+
     /// Returns the chunk size for the LOB.
     pub fn get_chunk_size(&mut self) -> Result<usize, Error> {
         if self.chunk_size.is_none() {
@@ -401,6 +411,20 @@ impl io::Read for Lob {
     }
 }
 
+/// Reads the two names after the fixed part of a BFILE locator, each behind
+/// its length.
+fn bfile_names(locator: &[u8]) -> Option<(String, String)> {
+    let mut rest = locator.get(constants::TTC_LOB_LOC_FIXED_SIZE..)?;
+    let mut name = || {
+        let (length, after) = rest.split_first_chunk::<2>()?;
+        let length = usize::from(u16::from_be_bytes(*length));
+        let (name, after) = after.split_at_checked(length)?;
+        rest = after;
+        String::from_utf8(name.to_vec()).ok()
+    };
+    Some((name()?, name()?))
+}
+
 /// Helper for performing safe math on offsets.
 fn seek_offset_helper(initial_value: u64, offset: i64) -> io::Result<u64> {
     if offset >= 0 {
@@ -491,4 +515,22 @@ enum LobStringEncoding {
     Utf16Be,
     /// Little-endian UTF-16 character data.
     Utf16Le,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_bfile_locator_names_its_file() {
+        let mut locator = vec![0; constants::TTC_LOB_LOC_FIXED_SIZE];
+        locator.extend(b"\x00\x0dDATA_PUMP_DIR\x00\x05x.bin");
+
+        assert_eq!(
+            bfile_names(&locator),
+            Some(("DATA_PUMP_DIR".to_string(), "x.bin".to_string()))
+        );
+        assert_eq!(bfile_names(&locator[..20]), None);
+        assert_eq!(bfile_names(&[]), None);
+    }
 }
