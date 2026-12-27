@@ -53,7 +53,9 @@ pub enum ErrorKind {
     IfileCycleDetected(String, String),
     IntegerTooLarge(usize, usize),
     InternalError(String),
+    InvalidAssociativeArrayIndex(i32),
     InvalidBindName(String),
+    InvalidCollectionIndex(usize),
     InvalidColumnIndex(usize),
     InvalidColumnName(String),
     InvalidConnectString(String, String),
@@ -77,6 +79,7 @@ pub enum ErrorKind {
     NoConnectString,
     NoCredentials,
     NoDataFound,
+    NoResolvedHosts,
     NotConnected,
     NotImplemented(String),
     NumericConversion,
@@ -279,11 +282,17 @@ impl fmt::Display for Error {
             ErrorKind::InternalError(error) => {
                 write!(fmt, "internal error: {error}",)?
             }
+            ErrorKind::InvalidAssociativeArrayIndex(index) => {
+                write!(fmt, "key {index} not found in associative array")?
+            }
             ErrorKind::InvalidBindName(name) => write!(
                 fmt,
                 "no bind placeholder named \":{name}\" was found \
                  in the SQL text"
             )?,
+            ErrorKind::InvalidCollectionIndex(key) => {
+                write!(fmt, "index {key} not found in collection")?
+            }
             ErrorKind::InvalidColumnIndex(index) => {
                 write!(fmt, "invalid column index {} (zero-based)", index)?
             }
@@ -385,6 +394,10 @@ impl fmt::Display for Error {
                 fmt.write_str("no credentials specified")?
             }
             ErrorKind::NoDataFound => fmt.write_str("no data found")?,
+            ErrorKind::NoResolvedHosts => fmt.write_str(
+                "all of the hosts defined in the connect string are \
+                 unresolvable",
+            )?,
             ErrorKind::NotConnected => {
                 fmt.write_str("not connected to database")?
             }
@@ -627,8 +640,16 @@ impl Error {
         Error::new(ErrorKind::InternalError(message.into()), None)
     }
 
+    pub(crate) fn invalid_associative_array_index(index: i32) -> Error {
+        Error::new(ErrorKind::InvalidAssociativeArrayIndex(index), None)
+    }
+
     pub(crate) fn invalid_bind_name(name: &str) -> Error {
         Error::new(ErrorKind::InvalidBindName(name.to_string()), None)
+    }
+
+    pub(crate) fn invalid_collection_index(index: usize) -> Error {
+        Error::new(ErrorKind::InvalidCollectionIndex(index), None)
     }
 
     pub(crate) fn invalid_column_index(index: usize) -> Error {
@@ -780,6 +801,10 @@ impl Error {
 
     pub(crate) fn no_data_found() -> Error {
         Error::new(ErrorKind::NoDataFound, None)
+    }
+
+    pub(crate) fn no_resolved_hosts() -> Error {
+        Error::new(ErrorKind::NoResolvedHosts, None)
     }
 
     pub(crate) fn not_connected() -> Error {
