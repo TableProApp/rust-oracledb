@@ -231,6 +231,11 @@ impl SqlParser<'_> {
                     self.parse_quoted_string()?;
                 }
             } else if !ch.is_whitespace() {
+                // only a PL/SQL block can start with a label
+                if ch == '<' && last_ch == '<' && !initial_keyword_found {
+                    initial_keyword_found = true;
+                    statement.is_plsql = true;
+                }
                 if ch == '-' && last_ch == '-' {
                     self.parse_single_line_comment();
                 } else if ch == '*' && last_ch == '/' {
@@ -249,5 +254,23 @@ impl SqlParser<'_> {
             last_ch = ch;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::*;
+
+    #[test]
+    fn a_block_may_start_with_a_label() {
+        for (sql, is_plsql) in [
+            ("<<outer>> BEGIN NULL; END;", true),
+            ("-- why\n<<create>>\nDECLARE n INT; BEGIN :a := 1; END;", true),
+            ("SELECT 1 FROM dual WHERE 1 << 2", false),
+        ] {
+            let statement =
+                CachedStatement::new(sql, StatementOptions::new()).unwrap();
+            assert_eq!(statement.is_plsql(), is_plsql, "{sql}");
+        }
     }
 }
