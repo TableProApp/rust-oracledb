@@ -63,6 +63,13 @@ const OSON_MAGIC_BYTE_1: u8 = 0xff;
 const OSON_MAGIC_BYTE_2: u8 = 0x4a;
 const OSON_MAGIC_BYTE_3: u8 = 0x5a;
 
+/// The deepest nesting that Oracle Database accepts in a document.
+const OSON_MAX_DEPTH: usize = 1024;
+
+/// The number of nodes that may be decoded for each byte of a document. Nodes
+/// can be shared, so there may be more of them than bytes.
+const OSON_MAX_NODES_PER_BYTE: usize = 8;
+
 // define OSON data types
 const OSON_TYPE_NULL: u8 = 0x30;
 const OSON_TYPE_TRUE: u8 = 0x31;
@@ -111,6 +118,8 @@ pub enum JsonValue {
 }
 
 struct OsonDecoder {
+    depth: usize,
+    nodes_left: usize,
     relative_offsets: bool,
     tree_seg_pos: usize,
     field_id_length: usize,
@@ -246,6 +255,7 @@ impl OsonDecoder {
     fn decode(&mut self, buf: &mut ReadBuffer) -> Result<JsonValue, Error> {
         // validate that the first three bytes are the expected "magic" bytes
         // that identify an OSON encoded image
+        self.nodes_left = buf.len().saturating_mul(OSON_MAX_NODES_PER_BYTE);
         let magic_bytes = buf.read_bytes(3)?;
         if magic_bytes[0] != OSON_MAGIC_BYTE_1
             || magic_bytes[1] != OSON_MAGIC_BYTE_2
@@ -406,13 +416,36 @@ impl OsonDecoder {
         &mut self,
         buf: &mut ReadBuffer,
     ) -> Result<JsonValue, Error> {
+        // offsets come from the server and may lead back to the same node
+        self.nodes_left = self
+            .nodes_left
+            .checked_sub(1)
+            .ok_or_else(Error::invalid_oson_encoded_bytes)?;
         let node_type = buf.read_u8()?;
         if node_type & 0x80 != 0 {
-            if node_type & 0x40 == 0 {
-                return self.decode_object_node(buf, node_type);
+            if self.depth == OSON_MAX_DEPTH {
+                return Err(Error::invalid_oson_encoded_bytes());
             }
-            return self.decode_array_node(buf, node_type);
+            self.depth += 1;
+            let value = if node_type & 0x40 == 0 {
+                self.decode_object_node(buf, node_type)
+            } else {
+                self.decode_array_node(buf, node_type)
+            };
+            self.depth -= 1;
+            return value;
         }
+        self.decode_scalar_node(buf, node_type)
+    }
+
+    /// Decodes a scalar node and returns it. It is kept apart from the
+    /// containers so that nested ones take little of the stack.
+    #[inline(never)]
+    fn decode_scalar_node(
+        &self,
+        buf: &mut ReadBuffer,
+        node_type: u8,
+    ) -> Result<JsonValue, Error> {
         match node_type {
             OSON_TYPE_NULL => Ok(JsonValue::Null),
             OSON_TYPE_TRUE => Ok(JsonValue::Boolean(true)),
@@ -526,6 +559,8 @@ impl OsonDecoder {
     /// Returns a new OsonDecoder instance.
     fn new() -> Self {
         Self {
+            depth: 0,
+            nodes_left: 0,
             tree_seg_pos: 0,
             relative_offsets: false,
             field_id_length: 0,
@@ -1020,4 +1055,74 @@ impl fmt::Debug for JsonValue {
 /// Encodes a JSON value into raw OSON bytes.
 pub(crate) fn encode_oson(value: &JsonValue) -> Result<Vec<u8>, Error> {
     Ok(OsonEncoder::new().encode(value)?.get_buf().to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Returns a document without field names, whose tree is the given bytes.
+    fn document(tree: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![
+            OSON_MAGIC_BYTE_1,
+            OSON_MAGIC_BYTE_2,
+            OSON_MAGIC_BYTE_3,
+            OSON_VERSION_MAX_FNAME_255,
+        ];
+        bytes.extend(OSON_FLAG_TREE_SEG_UINT32.to_be_bytes());
+        bytes.push(0);
+        bytes.extend(0u16.to_be_bytes());
+        bytes.extend((tree.len() as u32).to_be_bytes());
+        bytes.extend(0u16.to_be_bytes());
+        bytes.extend(tree);
+        bytes
+    }
+
+    fn decoded(tree: &[u8]) -> Result<JsonValue, Error> {
+        JsonValue::from_buf_fallible(&mut ReadBuffer::new(&document(tree)))
+    }
+
+    /// Returns arrays of one element, each holding the next.
+    fn nested(depth: u32) -> Vec<u8> {
+        let mut tree = Vec::new();
+        for level in 1..=depth {
+            tree.extend([0xe0, 1]);
+            tree.extend((level * 6).to_be_bytes());
+        }
+        tree.push(OSON_TYPE_NULL);
+        tree
+    }
+
+    #[test]
+    fn a_document_as_deep_as_oracle_allows_is_read() {
+        let mut value = decoded(&nested(1024)).unwrap();
+        let mut depth = 0;
+        while let JsonValue::JsonArray(mut children) = value {
+            value = children.remove(0);
+            depth += 1;
+        }
+        assert_eq!(depth, 1024);
+    }
+
+    #[test]
+    fn a_document_that_nests_too_deep_is_refused() {
+        assert!(decoded(&nested(1025)).is_err());
+    }
+
+    #[test]
+    fn an_array_that_holds_itself_is_refused() {
+        assert!(decoded(&[0xe0, 1, 0, 0, 0, 0]).is_err());
+    }
+
+    #[test]
+    fn arrays_that_share_their_children_do_not_grow_without_limit() {
+        let mut tree = Vec::new();
+        for level in 1..=60u32 {
+            tree.extend([0xe0, 2]);
+            tree.extend((level * 10).to_be_bytes());
+            tree.extend((level * 10).to_be_bytes());
+        }
+        tree.push(OSON_TYPE_NULL);
+        assert!(decoded(&tree).is_err());
+    }
 }

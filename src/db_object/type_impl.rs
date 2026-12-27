@@ -426,7 +426,7 @@ impl DbObjectTypeDescriptor {
             })
         } else {
             buf.set_pos(pos);
-            let mut attrs = Vec::with_capacity(num_expected_attrs);
+            let mut attrs = Vec::new();
             for _ in 0..num_expected_attrs {
                 let attr = DbObjectTypeDescriptorAttr::parse(&mut buf)?
                     .ok_or_else(Error::unexpected_result)?;

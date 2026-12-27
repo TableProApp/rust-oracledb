@@ -92,6 +92,11 @@ impl<'buf> ReadBuffer<'buf> {
         }
     }
 
+    /// Returns the number of bytes in the buffer, read or not.
+    pub(crate) fn len(&self) -> usize {
+        self.buf.len()
+    }
+
     /// Creates a new ReadBuffer from the given slice.
     pub(crate) fn new(buf: &'buf [u8]) -> Self {
         Self { buf, pos: 0, big_chunks: true }

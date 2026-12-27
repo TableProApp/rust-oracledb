@@ -75,7 +75,7 @@ impl<'buf> WireValue<'buf> {
         in_fetch: bool,
     ) -> Result<Self, Error> {
         let num_elements = buf.read_ub4()? as usize;
-        let mut array: Vec<Self> = Vec::with_capacity(num_elements);
+        let mut array: Vec<Self> = Vec::new();
         for _ in 0..num_elements {
             array.push(Self::scalar_from_response(
                 buf, client, db_type, options, row_sink, in_fetch,
